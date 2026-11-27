@@ -1,0 +1,41 @@
+{
+  "name": "pi-tool-only-io",
+  "version": "1.0.0",
+  "description": "Pi extension for flexible prompt orchestration and tool-call utilization",
+  "type": "module",
+  "author": "kitsch258",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kitsch258/pi-tool-only-io.git"
+  },
+  "homepage": "https://github.com/kitsch258/pi-tool-only-io#readme",
+  "keywords": [
+    "pi-package",
+    "pi-extension"
+  ],
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "^0.1.68"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0"
+  }
+}
