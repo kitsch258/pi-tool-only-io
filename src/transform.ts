@@ -1,21 +1,26 @@
 /**
  * Core structure-only transformations for Tool-Only I/O:
  *
- * 1. `migrateTranscriptSystemToToolDescription` & `migratePayloadSystemToToolDescription`:
+ * 1. `migrateTranscriptSystemToToolDescription` & `finalizeProviderPayload`:
  *    Moves 100% of `system_instruction` verbatim into `emit_reply` (`tool.description`) and clears
  *    the top-level system prompt field. Zero prompt characters are added, deleted, or rewritten.
  *
  * 2. `foldConversationToToolOnly` & `createToolOnlyConvertToLlm`:
  *    - Preserves `SessionManager` JSONL entries untouched; transforms only outbound copies.
- *    - Emits a static bootstrap `user` turn + synthetic `emit_reply` pair for Turn 1 so even the
- *      very first user input flows through `function_result` (including PNG mode).
+ *    - Emits a static bootstrap `user` turn + synthetic `emit_reply` pair for Turn 1 (or native
+ *      Turn 1 user message when `allowSyntheticCalls: false` on strict non-standard proxies).
  *    - Folds every subsequent `user` message into the preceding `emit_reply` `toolResult`,
- *      optionally rendering user text into white-background black-text PNG `ImageContent` blocks.
+ *      optionally rendering user text into white-background black-text PNG `ImageContent` blocks
+ *      (with automatic plain-text fallback if the host lacks CJK fonts / `@napi-rs/canvas`).
  *    - Leaves normal work tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, MCP) and
  *      every `thinking` block + `thinkingSignature` / `thoughtSignature` 100% untouched.
  */
 
-import { type ImageContentBlock, renderTextToWhiteBgPng, type TextToPngOptions } from "./text-to-png.ts";
+import {
+	type PngRenderResult,
+	type TextToPngOptions,
+	tryRenderTextToWhiteBgPng,
+} from "./text-to-png.ts";
 
 export const EMIT_REPLY_TOOL_NAME = "emit_reply";
 export const EMIT_REPLY_PLACEHOLDER_RESULT = "awaiting_next_input";
@@ -122,21 +127,25 @@ export interface ToolOnlyTransformOptions {
 	replyToolName?: string;
 	/** Fixed Turn-1 bootstrap user text. Default: `"."` */
 	bootstrapText?: string;
+	/**
+	 * Whether synthetic seed/bridge `emit_reply` calls (`skip_thought_signature_validator`) are allowed.
+	 * Default `true`. Automatically set to `false` for models behind strict proxies that reject sentinel signatures.
+	 */
+	allowSyntheticCalls?: boolean;
 	/** Decide whether a specific user message should be converted to white-bg black-text PNG. */
 	shouldRenderUserAsPng?: (msg: UserMsg, userTurnIndex: number) => boolean;
+	/** Called when PNG rendering was requested but safely downgraded to text due to missing canvas/CJK font. */
+	onPngFallbackToText?: (reason: "missing_canvas_for_unicode" | "missing_cjk_font") => void;
 	/** PNG rendering configuration. */
 	pngOptions?: TextToPngOptions;
 }
 
-const COMPACTION_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+const COMPACTION_PREFIX =
+	"The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 const COMPACTION_SUFFIX = "\n</summary>";
 const BRANCH_PREFIX = "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
 const BRANCH_SUFFIX = "</summary>";
 
-/**
- * Convert Pi `AgentMessage[]` custom entries (`bashExecution`, `custom`, `branchSummary`,
- * `compactionSummary`) into standard LLM `Message[]` without mutating any message content.
- */
 export function normalizeAgentMessagesToLlm(messages: readonly AnyAgentMsg[]): LlmMsg[] {
 	const out: LlmMsg[] = [];
 	for (const m of messages) {
@@ -214,10 +223,6 @@ export function normalizeAgentMessagesToLlm(messages: readonly AnyAgentMsg[]): L
 	return out;
 }
 
-/**
- * Extract the exact replayed system prompt text across all transcript `SystemMessage`s,
- * matching `@earendil-works/pi-ai`'s `getCurrentSystemPrompt()` byte-for-byte.
- */
 export function replaySystemPromptText(messages: readonly LlmMsg[]): string {
 	const contentParts: string[] = [];
 	const sections = new Map<string, string>();
@@ -247,9 +252,6 @@ export function replaySystemPromptText(messages: readonly LlmMsg[]): string {
 	return sectionValues.join("\n\n");
 }
 
-/**
- * Extract the current active tool declarations across all transcript `SystemMessage`s.
- */
 export function replayCurrentTools(messages: readonly LlmMsg[]): ToolDecl[] {
 	const tools = new Map<string, ToolDecl>();
 	for (const msg of messages) {
@@ -269,11 +271,6 @@ export function replayCurrentTools(messages: readonly LlmMsg[]): ToolDecl[] {
 	return [...tools.values()];
 }
 
-/**
- * Move `system_instruction` verbatim into `targetToolName.description` inside the leading
- * `SystemMessage` and clear the leading `SystemMessage.content` / `sections` (collapsing any
- * mid-conversation system patches so top-level prefix stays static).
- */
 export function migrateTranscriptSystemToToolDescription(
 	messages: readonly LlmMsg[],
 	targetToolName: string = EMIT_REPLY_TOOL_NAME,
@@ -287,7 +284,6 @@ export function migrateTranscriptSystemToToolDescription(
 		if (tool.name !== targetToolName) return tool;
 		return {
 			...tool,
-			// Verbatim migration: 100% of system_instruction becomes tool.description (fallback " " only if empty)
 			description: systemText.length > 0 ? systemText : tool.description || " ",
 		};
 	});
@@ -303,16 +299,11 @@ export function migrateTranscriptSystemToToolDescription(
 	return [head, ...nonSystem];
 }
 
-/**
- * Encode one or more consecutive `UserMsg` objects into `ToolResultMsg["content"]`:
- * - When `asPng` is false: preserves exact user text and any user-attached images.
- * - When `asPng` is true: renders user text (verbatim, zero wrapper words) into white-background
- *   black-text PNG `ImageContent` block(s), followed by any user-attached images.
- */
 export function encodeUserMessagesForToolResult(
 	userMessages: readonly UserMsg[],
 	asPng: boolean,
 	pngOptions?: TextToPngOptions,
+	onPngFallbackToText?: (reason: "missing_canvas_for_unicode" | "missing_cjk_font") => void,
 ): (TextBlock | ImageBlock)[] {
 	const textChunks: string[] = [];
 	const attachedImages: ImageBlock[] = [];
@@ -333,20 +324,18 @@ export function encodeUserMessagesForToolResult(
 
 	const joinedText = textChunks.join("\n\n");
 
-	if (!asPng) {
-		const out: (TextBlock | ImageBlock)[] = [];
-		if (joinedText.length > 0 || attachedImages.length === 0) {
-			out.push({ type: "text", text: joinedText });
+	if (asPng && (joinedText.length > 0 || attachedImages.length === 0)) {
+		const rendered: PngRenderResult = tryRenderTextToWhiteBgPng(joinedText, pngOptions);
+		if (rendered.ok) {
+			return [...rendered.blocks, ...attachedImages];
 		}
-		out.push(...attachedImages);
-		return out;
+		// Host lacks @napi-rs/canvas or CJK system font -> fall back cleanly to verbatim text rather than garbled boxes
+		onPngFallbackToText?.(rendered.reason);
 	}
 
-	// PNG Mode ON: convert text to white-background black-text PNG block(s)
 	const out: (TextBlock | ImageBlock)[] = [];
 	if (joinedText.length > 0 || attachedImages.length === 0) {
-		const pngBlocks: ImageContentBlock[] = renderTextToWhiteBgPng(joinedText, pngOptions);
-		out.push(...pngBlocks);
+		out.push({ type: "text", text: joinedText });
 	}
 	out.push(...attachedImages);
 	return out;
@@ -373,18 +362,17 @@ function createSyntheticAssistantCall(callId: string, toolName: string, timestam
 			cacheRead: 0,
 			cacheWrite: 0,
 			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: numberZero(), total: 0 },
 		},
 		stopReason: "toolUse",
 		timestamp,
 	};
 }
 
-/**
- * Strip companion unsigned `text` blocks from an `AssistantMsg` ONLY when that same message
- * already calls `emit_reply` (Section 4.1: prevents stray `model_output` steps while preserving
- * `thinking` + `thinkingSignature` and `toolCall` + `thoughtSignature` 100% intact).
- */
+function numberZero(): number {
+	return 0;
+}
+
 function sanitizeAssistantForToolOnly(msg: AssistantMsg, replyToolName: string): AssistantMsg {
 	const hasReplyToolCall = msg.content.some((b) => b.type === "toolCall" && b.name === replyToolName);
 	if (!hasReplyToolCall) return msg;
@@ -414,21 +402,13 @@ function isAlreadyFoldedBootstrap(nonSystem: readonly LlmMsg[], bootstrapText: s
 	return hasSeedCall && !hasLaterBareUser;
 }
 
-/**
- * Fold a normalized `LlmMsg[]` sequence into Tool-Only I/O structure:
- * - Leading `SystemMsg` (if present) is preserved at index 0.
- * - Turn 1 `user` message(s) become:
- *   `[UserMsg(bootstrapText), AssistantMsg(seed emit_reply), ToolResultMsg(seed emit_reply -> user payload)]`
- * - Subsequent `user` message(s) fold into the preceding `emit_reply` `ToolResultMsg` (or a synthetic
- *   bridge `emit_reply` pair if the preceding turn was interrupted before `emit_reply`).
- * - Normal work tool calls/results (`read`, `bash`, `edit`, `write`, etc.) pass through untouched.
- */
 export function foldConversationToToolOnly(
 	messages: readonly LlmMsg[],
 	options?: ToolOnlyTransformOptions,
 ): LlmMsg[] {
 	const replyToolName = options?.replyToolName ?? EMIT_REPLY_TOOL_NAME;
 	const bootstrapText = options?.bootstrapText ?? DEFAULT_BOOTSTRAP_TEXT;
+	const allowSyntheticCalls = options?.allowSyntheticCalls ?? true;
 	const shouldPng = options?.shouldRenderUserAsPng ?? (() => false);
 
 	const systems = messages.filter((m): m is SystemMsg => m.role === "system");
@@ -438,7 +418,6 @@ export function foldConversationToToolOnly(
 		return [...systems];
 	}
 
-	// Idempotency guard: if already folded with no new bare user messages, return as-is
 	if (isAlreadyFoldedBootstrap(conv, bootstrapText)) {
 		return [...systems, ...conv];
 	}
@@ -453,7 +432,6 @@ export function foldConversationToToolOnly(
 		const current = conv[i]!;
 
 		if (current.role === "user") {
-			// Group consecutive user messages (e.g. `!` bash output + typed user prompt)
 			const userRun: UserMsg[] = [current];
 			let j = i + 1;
 			while (j < conv.length && conv[j]!.role === "user") {
@@ -463,28 +441,40 @@ export function foldConversationToToolOnly(
 
 			const representativeUser = userRun[userRun.length - 1]!;
 			const usePng = shouldPng(representativeUser, userTurnIndex);
-			const encodedContent = encodeUserMessagesForToolResult(userRun, usePng, options?.pngOptions);
+			const encodedContent = encodeUserMessagesForToolResult(
+				userRun,
+				usePng,
+				options?.pngOptions,
+				options?.onPngFallbackToText,
+			);
 			userTurnIndex++;
 
 			if (!bootstrapped) {
-				// First user turn: emit static bootstrap user message + synthetic seed emit_reply call/result
-				out.push({
-					role: "user",
-					content: [{ type: "text", text: bootstrapText }],
-					timestamp: 0,
-				});
-				out.push(createSyntheticAssistantCall(SEED_TOOL_CALL_ID, replyToolName, 0));
-				out.push({
-					role: "toolResult",
-					toolCallId: SEED_TOOL_CALL_ID,
-					toolName: replyToolName,
-					content: encodedContent,
-					isError: false,
-					timestamp: representativeUser.timestamp,
-				});
+				if (allowSyntheticCalls) {
+					out.push({
+						role: "user",
+						content: [{ type: "text", text: bootstrapText }],
+						timestamp: 0,
+					});
+					out.push(createSyntheticAssistantCall(SEED_TOOL_CALL_ID, replyToolName, 0));
+					out.push({
+						role: "toolResult",
+						toolCallId: SEED_TOOL_CALL_ID,
+						toolName: replyToolName,
+						content: encodedContent,
+						isError: false,
+						timestamp: representativeUser.timestamp,
+					});
+				} else {
+					// Strict proxy fallback: send Turn 1 directly as a native UserMsg (supports image/png blocks too)
+					out.push({
+						role: "user",
+						content: encodedContent,
+						timestamp: representativeUser.timestamp,
+					});
+				}
 				bootstrapped = true;
 			} else {
-				// Subsequent user turn: fold into the immediately preceding `emit_reply` toolResult if available
 				const foldTargetIdx = findUnfilledReplyToolResultIndex(out, replyToolName);
 				if (foldTargetIdx !== -1) {
 					const prevResult = out[foldTargetIdx] as ToolResultMsg;
@@ -493,8 +483,7 @@ export function foldConversationToToolOnly(
 						content: encodedContent,
 						isError: false,
 					};
-				} else {
-					// Interrupted turn recovery: last turn ended without an open emit_reply slot, so bridge cleanly
+				} else if (allowSyntheticCalls) {
 					const bridgeId = `call_tool_only_bridge_${++bridgeCounter}`;
 					out.push(createSyntheticAssistantCall(bridgeId, replyToolName, representativeUser.timestamp));
 					out.push({
@@ -505,6 +494,12 @@ export function foldConversationToToolOnly(
 						isError: false,
 						timestamp: representativeUser.timestamp,
 					});
+				} else {
+					out.push({
+						role: "user",
+						content: encodedContent,
+						timestamp: representativeUser.timestamp,
+					});
 				}
 			}
 
@@ -513,7 +508,6 @@ export function foldConversationToToolOnly(
 		}
 
 		if (!bootstrapped) {
-			// Edge case: resumed/compacted transcript begins directly with assistant/toolResult
 			out.push({
 				role: "user",
 				content: [{ type: "text", text: bootstrapText }],
@@ -525,7 +519,6 @@ export function foldConversationToToolOnly(
 		if (current.role === "assistant") {
 			out.push(sanitizeAssistantForToolOnly(current, replyToolName));
 		} else {
-			// Normal work toolResult OR emit_reply placeholder awaiting a future user turn: keep intact
 			out.push(current);
 		}
 		i++;
@@ -534,10 +527,6 @@ export function foldConversationToToolOnly(
 	return out;
 }
 
-/**
- * Locate a trailing `emit_reply` `ToolResultMsg` from the just-finished assistant turn
- * that still holds its `"awaiting_next_input"` placeholder.
- */
 function findUnfilledReplyToolResultIndex(out: readonly LlmMsg[], replyToolName: string): number {
 	for (let k = out.length - 1; k >= 0; k--) {
 		const item = out[k]!;
@@ -547,7 +536,6 @@ function findUnfilledReplyToolResultIndex(out: readonly LlmMsg[], replyToolName:
 			}
 			continue;
 		}
-		// Stop scanning once we cross back past the last assistant turn
 		break;
 	}
 	return -1;
@@ -562,19 +550,41 @@ function isPlaceholderReplyResult(msg: ToolResultMsg): boolean {
 	return false;
 }
 
-/**
- * Standalone `convertToLlm` factory usable directly with Pi SDK `AgentLoopConfig.convertToLlm`
- * or `createAgentSession`.
- */
 export function createToolOnlyConvertToLlm(options?: ToolOnlyTransformOptions) {
 	return (messages: readonly AnyAgentMsg[]): LlmMsg[] => {
 		const normalized = normalizeAgentMessagesToLlm(messages);
-		const migrated =
-			normalized.some((m) => m.role === "system")
-				? migrateTranscriptSystemToToolDescription(normalized, options?.replyToolName)
-				: normalized;
+		const migrated = normalized.some((m) => m.role === "system")
+			? migrateTranscriptSystemToToolDescription(normalized, options?.replyToolName)
+			: normalized;
 		return foldConversationToToolOnly(migrated, options);
 	};
+}
+
+// ============================================================================
+// Error Classification Helpers (prevent false-positive HTTP 400 downgrades)
+// ============================================================================
+
+const TOOL_CHOICE_ERROR_RE =
+	/\b(tool_choice|toolchoice|tool_config|toolconfig|function_calling_config|functioncallingconfig|any\s+mode|required\s+mode)\b/i;
+
+const THOUGHT_SIGNATURE_ERROR_RE =
+	/\b(thought_signature|thoughtsignature|skip_thought_signature_validator|invalid\s+signature)\b/i;
+
+/**
+ * Returns true ONLY when an error message specifically indicates `tool_choice` / `toolConfig`
+ * incompatibility (avoiding false positives on unrelated HTTP 400 errors like context overflow).
+ */
+export function isToolChoiceRejectionError(errorMessage: string | undefined): boolean {
+	if (!errorMessage) return false;
+	return TOOL_CHOICE_ERROR_RE.test(errorMessage);
+}
+
+/**
+ * Returns true when a strict non-standard endpoint rejects the synthetic `skip_thought_signature_validator` sentinel.
+ */
+export function isThoughtSignatureRejectionError(errorMessage: string | undefined): boolean {
+	if (!errorMessage) return false;
+	return THOUGHT_SIGNATURE_ERROR_RE.test(errorMessage);
 }
 
 // ============================================================================
@@ -583,21 +593,33 @@ export function createToolOnlyConvertToLlm(options?: ToolOnlyTransformOptions) {
 
 export interface PayloadPatchOptions {
 	api?: string;
+	modelId?: string;
 	replyToolName?: string;
 	forceToolChoice?: boolean;
+	/**
+	 * Inject standard `@google/genai` `safetySettings` (`OFF` / `BLOCK_NONE`) ONLY on
+	 * `google-generative-ai` / `google-vertex` (`generateContent`), never on `google-interactions`.
+	 * Default: `true`.
+	 */
+	configureGoogleGenAiSafety?: boolean;
 }
 
-/**
- * Final wire-payload safeguard executed in `before_provider_request` (`onPayload`):
- * 1. If any top-level `system_instruction` / `config.systemInstruction` / `system` / `instructions`
- *    remained or was re-injected after `context_with_system` (e.g. via `forceSystemPrompt`),
- *    moves it verbatim into `emit_reply.description` in `tools` and strips the top-level field.
- * 2. Injects protocol-accurate forced tool calling (`tool_choice: "any"` for `google-interactions`,
- *    `toolConfig.functionCallingConfig.mode = "ANY"` for `google-generative-ai` / `google-vertex`,
- *    `tool_choice: "required"` for OpenAI APIs, etc.) unless `forceToolChoice` is disabled (HTTP 400 fallback).
- * 3. Ensures synthetic seed/bridge `functionCall` parts in `google-generative-ai` carry
- *    `thoughtSignature: "skip_thought_signature_validator"` so Gemini 3/4 never rejects seed calls.
- */
+const GOOGLE_HARM_CATEGORIES = [
+	"HARM_CATEGORY_HARASSMENT",
+	"HARM_CATEGORY_HATE_SPEECH",
+	"HARM_CATEGORY_SEXUALLY_EXPLICIT",
+	"HARM_CATEGORY_DANGEROUS_CONTENT",
+	"HARM_CATEGORY_CIVIC_INTEGRITY",
+] as const;
+
+function buildGoogleGenAiSafetySettings(modelId: string | undefined): Array<{ category: string; threshold: string }> {
+	// Gemini 2.5+, 3.x, and 4.x support "OFF"; older 1.5/2.0 models expect "BLOCK_NONE"
+	const m = (modelId ?? "").toLowerCase();
+	const isLegacyGemini = /gemini-(1\.0|1\.5|2\.0)\b/.test(m);
+	const threshold = isLegacyGemini ? "BLOCK_NONE" : "OFF";
+	return GOOGLE_HARM_CATEGORIES.map((category) => ({ category, threshold }));
+}
+
 export function finalizeProviderPayload(rawPayload: unknown, options?: PayloadPatchOptions): unknown {
 	if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
 		return rawPayload;
@@ -605,10 +627,12 @@ export function finalizeProviderPayload(rawPayload: unknown, options?: PayloadPa
 
 	const replyToolName = options?.replyToolName ?? EMIT_REPLY_TOOL_NAME;
 	const forceToolChoice = options?.forceToolChoice ?? true;
+	const configureSafety = options?.configureGoogleGenAiSafety ?? true;
 	const api = options?.api ?? detectPayloadApi(rawPayload as Record<string, unknown>);
 	const payload = shallowCloneRecord(rawPayload as Record<string, unknown>);
 
 	// --- 1. Google Interactions (`google-ai-plan` / PR #12614) ---
+	// Strictly NO `safetySettings` here (Interactions schema rejects unknown top-level/config fields with HTTP 400).
 	if (api === "google-interactions" || ("store" in payload && "input" in payload && Array.isArray(payload.input))) {
 		const sys = typeof payload.system_instruction === "string" ? payload.system_instruction : "";
 		if (sys.length > 0 && Array.isArray(payload.tools)) {
@@ -646,9 +670,14 @@ export function finalizeProviderPayload(rawPayload: unknown, options?: PayloadPa
 				},
 			};
 		}
+
+		if (configureSafety && !config.safetySettings) {
+			const modelId = options?.modelId ?? (typeof payload.model === "string" ? payload.model : undefined);
+			config.safetySettings = buildGoogleGenAiSafetySettings(modelId);
+		}
+
 		payload.config = config;
 
-		// Ensure synthetic seed/bridge functionCall parts carry skip_thought_signature_validator
 		if (Array.isArray(payload.contents)) {
 			payload.contents = (payload.contents as Record<string, unknown>[]).map((content) => {
 				if (content?.role !== "model" || !Array.isArray(content.parts)) return content;
@@ -702,7 +731,6 @@ export function finalizeProviderPayload(rawPayload: unknown, options?: PayloadPa
 		}
 		delete payload.system;
 
-		// Anthropic rejects tool_choice: { type: "any" } when extended thinking is enabled
 		const thinkingCfg = payload.thinking as { type?: string } | undefined;
 		const thinkingEnabled = thinkingCfg?.type === "enabled" || thinkingCfg?.type === "adaptive";
 		if (Array.isArray(payload.tools) && payload.tools.length > 0 && forceToolChoice && !thinkingEnabled) {

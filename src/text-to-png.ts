@@ -2,11 +2,14 @@
  * Renders user input text into crisp white-background, black-text PNG image block(s)
  * (`{ type: "image", mimeType: "image/png", data: "<base64>" }`) for `ToolResultMessage.content`.
  *
+ * Safeguards:
  * - Primary engine: `@napi-rs/canvas` (Skia) with system CJK + Latin fonts, word/CJK wrapping,
  *   multi-page splitting for very tall inputs, and deterministic SHA-256 caching so repeated turns
- *   emit the exact same Base64 PNG bytes (preserving Gemini 4 implicit prefix cache).
- * - Fallback engine: Zero-dependency pure Node.js (`node:zlib`) 1-bit/RGB PNG rasterizer so the
- *   extension never crashes even if run via `pi -e` before `npm install`.
+ *   emit byte-identical Base64 PNG data (preserving Gemini 4 implicit prefix cache).
+ * - Font/Engine preflight: Verifies `@napi-rs/canvas` availability AND probes actual CJK glyph
+ *   rendering (detecting headless Linux systems missing CJK fonts where glyphs become `.notdef`
+ *   tofu boxes). Never emits unreadable codepoint-grid boxes for non-ASCII text; callers can
+ *   safely fall back to plain text via `tryRenderTextToWhiteBgPng()`.
  */
 
 import { createHash } from "node:crypto";
@@ -34,8 +37,12 @@ export interface TextToPngOptions {
 	fontFamily?: string;
 }
 
+export type PngRenderResult =
+	| { ok: true; blocks: ImageContentBlock[] }
+	| { ok: false; reason: "missing_canvas_for_unicode" | "missing_cjk_font" };
+
 const DEFAULT_FONT_FAMILY =
-	'"Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "SimHei", "Segoe UI", Consolas, monospace, sans-serif';
+	'"Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "SimHei", "Segoe UI", Consolas, monospace, sans-serif';
 
 interface CanvasLikeContext {
 	fillStyle: string;
@@ -44,6 +51,7 @@ interface CanvasLikeContext {
 	fillRect(x: number, y: number, w: number, h: number): void;
 	fillText(text: string, x: number, y: number): void;
 	measureText(text: string): { width: number };
+	getImageData(x: number, y: number, w: number, h: number): { data: Uint8ClampedArray };
 }
 
 interface CanvasLike {
@@ -54,6 +62,7 @@ interface CanvasLike {
 type CreateCanvasFn = (width: number, height: number) => CanvasLike;
 
 let cachedCreateCanvas: CreateCanvasFn | null | undefined;
+const cjkFontSupportByFamily = new Map<string, boolean>();
 
 function getCreateCanvas(): CreateCanvasFn | null {
 	if (cachedCreateCanvas !== undefined) return cachedCreateCanvas;
@@ -67,16 +76,63 @@ function getCreateCanvas(): CreateCanvasFn | null {
 	return cachedCreateCanvas;
 }
 
+export function containsNonAscii(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		if (text.charCodeAt(i) > 0x7f) return true;
+	}
+	return false;
+}
+
+function containsCjkOrFullwidth(text: string): boolean {
+	return /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF]/u.test(text);
+}
+
+/**
+ * Probe once per font stack whether Skia can render real CJK glyphs rather than
+ * blank pixels or identical `.notdef` missing-glyph tofu rectangles.
+ */
+function hasUsableCjkFont(createCanvas: CreateCanvasFn, fontFamily: string): boolean {
+	const cached = cjkFontSupportByFamily.get(fontFamily);
+	if (cached !== undefined) return cached;
+
+	const renderProbeGlyph = (glyph: string): Uint8ClampedArray => {
+		const c = createCanvas(32, 32);
+		const ctx = c.getContext("2d");
+		ctx.fillStyle = "#FFFFFF";
+		ctx.fillRect(0, 0, 32, 32);
+		ctx.fillStyle = "#000000";
+		ctx.font = `20px ${fontFamily}`;
+		ctx.textBaseline = "top";
+		ctx.fillText(glyph, 4, 4);
+		return ctx.getImageData(0, 0, 32, 32).data;
+	};
+
+	const glyphA = renderProbeGlyph("永");
+	const glyphB = renderProbeGlyph("郁");
+
+	let inkA = 0;
+	let diffPixels = 0;
+	for (let i = 0; i < glyphA.length; i += 4) {
+		if (glyphA[i]! < 200) inkA++;
+		if (Math.abs(glyphA[i]! - glyphB[i]!) > 16) diffPixels++;
+	}
+
+	// Real CJK font must draw visible ink AND render distinct bitmaps for "永" vs "郁" (not identical tofu boxes)
+	const supported = inkA > 15 && diffPixels > 15;
+	cjkFontSupportByFamily.set(fontFamily, supported);
+	return supported;
+}
+
 // Deterministic bounded cache: same text + options => byte-identical PNG Base64 across turns.
 const MAX_PNG_CACHE_ENTRIES = 256;
 const pngCache = new Map<string, ImageContentBlock[]>();
 
-function getCacheKey(text: string, opts: Required<TextToPngOptions>): string {
+function getCacheKey(text: string, opts: Required<TextToPngOptions>, engine: "skia" | "ascii"): string {
 	return createHash("sha256")
 		.update(
 			JSON.stringify({
-				v: 1,
-				hasCanvas: Boolean(getCreateCanvas()),
+				v: 2,
+				engine,
 				text,
 				opts,
 			}),
@@ -93,12 +149,8 @@ function rememberCache(key: string, value: ImageContentBlock[]): ImageContentBlo
 	return value;
 }
 
-/**
- * Convert plain user text (verbatim, zero content modification) into one or more
- * white-background (`#FFFFFF`), black-text (`#000000`) PNG `ImageContent` blocks.
- */
-export function renderTextToWhiteBgPng(rawText: string, options?: TextToPngOptions): ImageContentBlock[] {
-	const opts: Required<TextToPngOptions> = {
+function resolveOptions(options?: TextToPngOptions): Required<TextToPngOptions> {
+	return {
 		width: options?.width ?? 960,
 		padding: options?.padding ?? 32,
 		fontSize: options?.fontSize ?? 22,
@@ -106,21 +158,62 @@ export function renderTextToWhiteBgPng(rawText: string, options?: TextToPngOptio
 		maxPageHeight: options?.maxPageHeight ?? 3600,
 		fontFamily: options?.fontFamily ?? DEFAULT_FONT_FAMILY,
 	};
+}
 
-	// Normalize CRLF -> LF and expand tabs to 4 spaces purely for visual glyph layout
-	const normalized = (rawText.length > 0 ? rawText : " ").replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\t/g, "    ");
-	const cacheKey = getCacheKey(normalized, opts);
-	const hit = pngCache.get(cacheKey);
-	if (hit) {
-		return hit.map((b) => ({ ...b }));
+/**
+ * Safe conversion entrypoint: returns `{ ok: false, reason }` instead of drawing unreadable
+ * fallback boxes when non-ASCII/CJK text cannot be rendered legibly on the current host.
+ */
+export function tryRenderTextToWhiteBgPng(
+	rawText: string,
+	options?: TextToPngOptions,
+	overrides?: { forceNoCanvas?: boolean },
+): PngRenderResult {
+	const opts = resolveOptions(options);
+	const normalized = (rawText.length > 0 ? rawText : " ")
+		.replace(/\r\n/g, "\n")
+		.replace(/\r/g, "\n")
+		.replace(/\t/g, "    ");
+
+	const createCanvas = overrides?.forceNoCanvas ? null : getCreateCanvas();
+
+	if (!createCanvas) {
+		if (containsNonAscii(normalized)) {
+			return { ok: false, reason: "missing_canvas_for_unicode" };
+		}
+		const cacheKey = getCacheKey(normalized, opts, "ascii");
+		const hit = pngCache.get(cacheKey);
+		if (hit) return { ok: true, blocks: hit.map((b) => ({ ...b })) };
+		const blocks = renderAsciiWithPureNodeFallback(normalized, opts);
+		return { ok: true, blocks: rememberCache(cacheKey, blocks).map((b) => ({ ...b })) };
 	}
 
-	const createCanvas = getCreateCanvas();
-	const blocks = createCanvas
-		? renderWithSkiaCanvas(createCanvas, normalized, opts)
-		: renderWithPureNodeFallback(normalized, opts);
+	if (containsCjkOrFullwidth(normalized) && !hasUsableCjkFont(createCanvas, opts.fontFamily)) {
+		return { ok: false, reason: "missing_cjk_font" };
+	}
 
-	return rememberCache(cacheKey, blocks).map((b) => ({ ...b }));
+	const cacheKey = getCacheKey(normalized, opts, "skia");
+	const hit = pngCache.get(cacheKey);
+	if (hit) return { ok: true, blocks: hit.map((b) => ({ ...b })) };
+
+	const blocks = renderWithSkiaCanvas(createCanvas, normalized, opts);
+	return { ok: true, blocks: rememberCache(cacheKey, blocks).map((b) => ({ ...b })) };
+}
+
+/**
+ * Convert user text into white-background (`#FFFFFF`), black-text (`#000000`) PNG block(s).
+ * Throws an informative Error if the current host lacks `@napi-rs/canvas` or CJK fonts for Unicode input.
+ */
+export function renderTextToWhiteBgPng(rawText: string, options?: TextToPngOptions): ImageContentBlock[] {
+	const res = tryRenderTextToWhiteBgPng(rawText, options);
+	if (!res.ok) {
+		throw new Error(
+			res.reason === "missing_canvas_for_unicode"
+				? "Cannot render non-ASCII text to PNG without @napi-rs/canvas installed."
+				: "Cannot render CJK text to PNG because no usable CJK system font was found on this host.",
+		);
+	}
+	return res.blocks;
 }
 
 function renderWithSkiaCanvas(
@@ -147,7 +240,6 @@ function renderWithSkiaCanvas(
 	if (pages.length === 0) pages.push([""]);
 
 	return pages.map((pageLines) => {
-		// Fit width tightly on short single-line inputs while respecting minimum readability size
 		let contentWidth = 0;
 		for (const line of pageLines) {
 			contentWidth = Math.max(contentWidth, Math.ceil(measureCtx.measureText(line).width));
@@ -185,10 +277,6 @@ function renderWithSkiaCanvas(
 	});
 }
 
-/**
- * Grapheme/character-aware line wrapper that keeps words together when possible
- * and cleanly wraps CJK / long tokens at `maxWidth`.
- */
 function wrapLinesWithMeasure(
 	text: string,
 	maxWidth: number,
@@ -207,7 +295,6 @@ function wrapLinesWithMeasure(
 			continue;
 		}
 
-		// Tokenize into ASCII words, whitespace runs, or individual CJK/Unicode code points
 		const tokens = paragraph.match(/[A-Za-z0-9_./:@-]+|[ ]+|[^A-Za-z0-9_./:@ -]/gu) ?? [...paragraph];
 		let currentLine = "";
 
@@ -226,7 +313,6 @@ function wrapLinesWithMeasure(
 				}
 			}
 
-			// Single token wider than maxWidth: break character by character
 			let chunk = "";
 			for (const ch of token) {
 				if (chunk.length > 0 && measure(chunk + ch) > maxWidth) {
@@ -248,10 +334,10 @@ function wrapLinesWithMeasure(
 }
 
 // ============================================================================
-// Pure Node.js Zero-Dependency PNG Fallback (used only if @napi-rs/canvas is absent)
+// Pure Node.js Zero-Dependency ASCII PNG Fallback (used ONLY for pure ASCII if @napi-rs/canvas is absent)
 // ============================================================================
 
-function renderWithPureNodeFallback(
+function renderAsciiWithPureNodeFallback(
 	text: string,
 	opts: Required<TextToPngOptions>,
 ): ImageContentBlock[] {
@@ -267,19 +353,16 @@ function renderWithPureNodeFallback(
 			lines.push("");
 			continue;
 		}
-		const chars = [...rawLine];
-		for (let i = 0; i < chars.length; i += maxCols) {
-			lines.push(chars.slice(i, i + maxCols).join(""));
+		for (let i = 0; i < rawLine.length; i += maxCols) {
+			lines.push(rawLine.slice(i, i + maxCols));
 		}
 	}
 	if (lines.length === 0) lines.push("");
 
-	const maxColsUsed = Math.max(12, ...lines.map((l) => [...l].length));
+	const maxColsUsed = Math.max(12, ...lines.map((l) => l.length));
 	const width = Math.min(opts.width, opts.padding * 2 + maxColsUsed * glyphW);
 	const height = opts.padding * 2 + lines.length * lineStep;
 
-	// Grayscale 8-bit image: 0xFF = pure white, 0x00 = pure black.
-	// Each scanline starts with filter byte 0x00 (None).
 	const stride = width + 1;
 	const rawScanlines = Buffer.alloc(stride * height, 0xff);
 	for (let y = 0; y < height; y++) {
@@ -300,11 +383,11 @@ function renderWithPureNodeFallback(
 	};
 
 	for (let row = 0; row < lines.length; row++) {
-		const chars = [...lines[row]!];
+		const line = lines[row]!;
 		const baseY = opts.padding + row * lineStep;
-		for (let col = 0; col < chars.length; col++) {
+		for (let col = 0; col < line.length; col++) {
 			const baseX = opts.padding + col * glyphW;
-			drawFallbackGlyph(chars[col]!, baseX, baseY, scale, setBlackPixel);
+			drawAsciiGlyph(line[col]!, baseX, baseY, scale, setBlackPixel);
 		}
 	}
 
@@ -318,7 +401,6 @@ function renderWithPureNodeFallback(
 	];
 }
 
-// Compact 5x7 ASCII bitmap patterns for zero-dependency fallback
 const ASCII_5X7: Record<string, number[]> = {
 	" ": [0, 0, 0, 0, 0, 0, 0],
 	"!": [4, 4, 4, 4, 4, 0, 4],
@@ -391,7 +473,7 @@ const ASCII_5X7: Record<string, number[]> = {
 	"~": [0, 8, 21, 2, 0, 0, 0],
 };
 
-function drawFallbackGlyph(
+function drawAsciiGlyph(
 	ch: string,
 	baseX: number,
 	baseY: number,
@@ -399,34 +481,16 @@ function drawFallbackGlyph(
 	plot: (x: number, y: number) => void,
 ): void {
 	const upper = ch.toUpperCase();
-	const rows = ASCII_5X7[ch] ?? ASCII_5X7[upper];
+	const rows = ASCII_5X7[ch] ?? ASCII_5X7[upper] ?? ASCII_5X7["?"];
+	if (!rows) return;
 	const isLower = ch >= "a" && ch <= "z";
-	if (rows) {
-		const yShift = isLower ? 1 : 0;
-		for (let r = 0; r < rows.length; r++) {
-			const bits = rows[r]!;
-			for (let c = 0; c < 5; c++) {
-				if ((bits >> (4 - c)) & 1) {
-					plot(baseX + (c + 1) * scale, baseY + (r + 2 + yShift) * scale);
-				}
+	const yShift = isLower ? 1 : 0;
+	for (let r = 0; r < rows.length; r++) {
+		const bits = rows[r]!;
+		for (let c = 0; c < 5; c++) {
+			if ((bits >> (4 - c)) & 1) {
+				plot(baseX + (c + 1) * scale, baseY + (r + 2 + yShift) * scale);
 			}
-		}
-		return;
-	}
-
-	// Non-ASCII fallback box with deterministic codepoint pattern if @napi-rs/canvas is missing
-	const cp = ch.codePointAt(0) ?? 0x3f;
-	for (let i = 0; i < 7; i++) {
-		plot(baseX + i * scale, baseY + scale);
-		plot(baseX + i * scale, baseY + 9 * scale);
-		plot(baseX + 0, baseY + (i + 1) * scale);
-		plot(baseX + 6 * scale, baseY + (i + 1) * scale);
-	}
-	for (let bit = 0; bit < 16; bit++) {
-		if ((cp >> bit) & 1) {
-			const gx = 1 + (bit % 5);
-			const gy = 3 + Math.floor(bit / 5);
-			plot(baseX + gx * scale, baseY + gy * scale);
 		}
 	}
 }
@@ -466,11 +530,11 @@ function encodeGrayscalePng(width: number, height: number, rawScanlines: Buffer)
 	const ihdr = Buffer.alloc(13);
 	ihdr.writeUInt32BE(width, 0);
 	ihdr.writeUInt32BE(height, 4);
-	ihdr[8] = 8; // 8-bit depth
-	ihdr[9] = 0; // Color type 0: grayscale
-	ihdr[10] = 0; // Compression: deflate
-	ihdr[11] = 0; // Filter: adaptive
-	ihdr[12] = 0; // Interlace: none
+	ihdr[8] = 8;
+	ihdr[9] = 0;
+	ihdr[10] = 0;
+	ihdr[11] = 0;
+	ihdr[12] = 0;
 
 	const idatData = deflateSync(rawScanlines, { level: 6 });
 	return Buffer.concat([

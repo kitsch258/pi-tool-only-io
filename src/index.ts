@@ -1,16 +1,5 @@
 /**
  * Pi Extension: `@earendil-works/pi` Tool-Only I/O + System-in-Tool-Description + PNG Input Toggle
- *
- * Features:
- * 1. Tool-Only I/O loop with terminating `emit_reply({ content })` (`terminate: true`) + full
- *    compatibility with built-in tools (`read`, `bash`, `powershell`, `edit`, `write`, `grep`, `find`, `ls`, MCP).
- * 2. Moves 100% of `system_instruction` verbatim into `emit_reply`'s `tool.description` and removes
- *    top-level `system_instruction` — modifying ONLY prompt structure, ZERO prompt content.
- * 3. Clickable TUI toggle button (`MouseRegion` widget above editor) + `Alt+P` shortcut + `/png` command
- *    that converts outbound user input into crisp white-background, black-text PNG `ImageContent` inside
- *    `emit_reply`'s `function_result` (`ToolResultMessage.content`), while keeping `SessionManager` JSONL clean
- *    and locking historical per-turn representations so Gemini 4's implicit prefix cache stays intact.
- * 4. Borderless streaming typewriter TUI rendering for `emit_reply` + HTTP 400 `toolChoice: "any"` -> `"auto"` fallback.
  */
 
 import { createHash } from "node:crypto";
@@ -31,7 +20,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { StreamingJsonContentParser } from "./streaming-json.ts";
-import { renderTextToWhiteBgPng } from "./text-to-png.ts";
+import { renderTextToWhiteBgPng, tryRenderTextToWhiteBgPng } from "./text-to-png.ts";
 import {
 	type AnyAgentMsg,
 	createToolOnlyConvertToLlm,
@@ -40,6 +29,8 @@ import {
 	EMIT_REPLY_TOOL_NAME,
 	finalizeProviderPayload,
 	foldConversationToToolOnly,
+	isThoughtSignatureRejectionError,
+	isToolChoiceRejectionError,
 	migrateTranscriptSystemToToolDescription,
 	normalizeAgentMessagesToLlm,
 	type UserMsg,
@@ -51,10 +42,13 @@ export {
 	EMIT_REPLY_TOOL_NAME,
 	finalizeProviderPayload,
 	foldConversationToToolOnly,
+	isThoughtSignatureRejectionError,
+	isToolChoiceRejectionError,
 	migrateTranscriptSystemToToolDescription,
 	normalizeAgentMessagesToLlm,
 	renderTextToWhiteBgPng,
 	StreamingJsonContentParser,
+	tryRenderTextToWhiteBgPng,
 };
 
 const STATE_ENTRY_TYPE = "tool-only-io:state";
@@ -96,21 +90,21 @@ export default function toolOnlyIoExtension(pi: ExtensionAPI): void {
 	let pngInputEnabled = false;
 	let activeWidgetTui: TUI | null = null;
 	let activeWidgetComponent: Component | null = null;
+	let warnedPngFallbackReason: string | null = null;
 
-	// Per-user-message PNG mode lock so toggling PNG mid-session NEVER alters earlier turns' cached prefix
+	// Per-user-turn PNG mode lock so toggling PNG mid-session NEVER alters earlier turns' cached prefix
 	const turnModeByFingerprint = new Map<string, boolean>();
 	const pendingQueueModes: boolean[] = [];
 
-	// Models that returned HTTP 400 on forced `toolChoice: "any"` fall back to `"auto"`
-	const autoFallbackModels = new Set<string>();
-	let lastRequestUsedForceToolChoice = false;
-	let lastRequestModelKey: string | null = null;
+	// Precise per-model compatibility fallbacks (triggered ONLY by verified error messages, never generic 400s)
+	const autoToolChoiceModels = new Set<string>();
+	const seedlessSignatureModels = new Set<string>();
+	let lastRequestHttpStatus: number | null = null;
 
 	// Per-message streaming JSON parser isolated by `contentIndex` (never collides with `thinking` blocks)
 	const streamParsersByIndex = new Map<number, StreamingJsonContentParser>();
 	const liveContentByToolCallId = new Map<string, string>();
 
-	// CLI flags
 	pi.registerFlag("png-input", {
 		description: "Render user text inputs into white-bg black-text PNG inside function_result",
 		type: "boolean",
@@ -125,8 +119,6 @@ export default function toolOnlyIoExtension(pi: ExtensionAPI): void {
 	// -------------------------------------------------------------------------
 	// 1. Register terminating output tool `emit_reply` (zero system prompt injection)
 	// -------------------------------------------------------------------------
-	// Note: `promptSnippet` and `promptGuidelines` are intentionally OMITTED so Pi's
-	// system prompt content is 100% untouched.
 	const emitReplyTool = defineTool({
 		name: EMIT_REPLY_TOOL_NAME,
 		label: "Reply",
@@ -143,10 +135,10 @@ export default function toolOnlyIoExtension(pi: ExtensionAPI): void {
 		},
 
 		renderCall(args, theme, context) {
-			// Prefer exact incrementally unescaped stream buffer while streaming, then finalized `args.content`
 			const streamed = liveContentByToolCallId.get(context.toolCallId);
 			const text =
-				typeof args?.content === "string" && (context.argsComplete || !streamed || args.content.length >= streamed.length)
+				typeof args?.content === "string" &&
+				(context.argsComplete || !streamed || args.content.length >= streamed.length)
 					? args.content
 					: (streamed ?? "");
 
@@ -181,7 +173,7 @@ export default function toolOnlyIoExtension(pi: ExtensionAPI): void {
 	pi.registerTool(emitReplyTool);
 
 	// -------------------------------------------------------------------------
-	// 2. Streaming incremental JSON string parser isolated from `thinking` blocks
+	// 2. Streaming incremental JSON string parser & precise error inspection
 	// -------------------------------------------------------------------------
 	pi.on("message_start", (event) => {
 		if (event.message.role === "assistant") {
@@ -208,15 +200,39 @@ export default function toolOnlyIoExtension(pi: ExtensionAPI): void {
 		} else if (ev.type === "toolcall_end") {
 			streamParsersByIndex.delete(ev.contentIndex);
 			if (ev.toolCall.name === EMIT_REPLY_TOOL_NAME) {
-				const finalContent = typeof ev.toolCall.arguments?.content === "string" ? ev.toolCall.arguments.content : "";
+				const finalContent =
+					typeof ev.toolCall.arguments?.content === "string" ? ev.toolCall.arguments.content : "";
 				liveContentByToolCallId.set(ev.toolCall.id, finalContent);
 			}
 		}
 	});
 
-	pi.on("message_end", (event) => {
-		if (event.message.role === "assistant") {
-			streamParsersByIndex.clear();
+	pi.on("message_end", (event, ctx) => {
+		if (event.message.role !== "assistant") return;
+		streamParsersByIndex.clear();
+
+		// Inspect exact provider error text before deciding any protocol downgrade
+		if (event.message.stopReason === "error" && lastRequestHttpStatus === 400) {
+			const errText = event.message.errorMessage;
+			const modelKey = `${event.message.provider}/${event.message.model}`;
+
+			if (!autoToolChoiceModels.has(modelKey) && isToolChoiceRejectionError(errText)) {
+				autoToolChoiceModels.add(modelKey);
+				if (ctx.hasUI) {
+					ctx.ui.notify(
+						`检测到模型 ${modelKey} 不支持强制 tool_choice，已针对该模型回退为 auto`,
+						"warning",
+					);
+				}
+			} else if (!seedlessSignatureModels.has(modelKey) && isThoughtSignatureRejectionError(errText)) {
+				seedlessSignatureModels.add(modelKey);
+				if (ctx.hasUI) {
+					ctx.ui.notify(
+						`检测到当前端点校验合成签名，已切换为仅使用真实模型签名模式`,
+						"warning",
+					);
+				}
+			}
 		}
 	});
 
@@ -238,7 +254,20 @@ export default function toolOnlyIoExtension(pi: ExtensionAPI): void {
 	}
 
 	function setPngInputMode(next: boolean, ctx: ExtensionContext, notifyUser = true): void {
+		if (next) {
+			// Preflight check with a sample CJK string so user gets immediate feedback if canvas/font is missing
+			const probe = tryRenderTextToWhiteBgPng("测试");
+			if (!probe.ok) {
+				const msg =
+					probe.reason === "missing_canvas_for_unicode"
+						? "未检测到 @napi-rs/canvas（请先在插件目录执行 npm install），中文输入将自动回退纯文本以免变乱码"
+						: "当前系统未安装可用的中文字体，中文输入将自动回退纯文本以免变方块";
+				if (ctx.hasUI) ctx.ui.notify(msg, "warning");
+			}
+		}
+
 		pngInputEnabled = next;
+		warnedPngFallbackReason = null;
 		pi.appendEntry(STATE_ENTRY_TYPE, { pngInputEnabled } satisfies PersistedToggleState);
 		refreshUi(ctx);
 		if (notifyUser && ctx.hasUI) {
@@ -329,7 +358,6 @@ export default function toolOnlyIoExtension(pi: ExtensionAPI): void {
 			}
 		}
 
-		// Ensure `emit_reply` is active alongside all current work tools (`read`, `bash`, `edit`, `write`, etc.)
 		const activeTools = pi.getActiveTools();
 		if (!activeTools.includes(EMIT_REPLY_TOOL_NAME)) {
 			pi.setActiveTools([...activeTools, EMIT_REPLY_TOOL_NAME]);
@@ -360,20 +388,29 @@ export default function toolOnlyIoExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("png", {
-		description: "Toggle or set white-bg black-text PNG input mode (/png [on|off|status])",
+		description: "Toggle or set white-bg black-text PNG input mode (/png [on|off|status|reset])",
 		getArgumentCompletions: (prefix) => {
 			const opts = [
 				{ value: "on", label: "on", description: "Enable white-bg black-text PNG input in function_result" },
 				{ value: "off", label: "off", description: "Disable PNG input (use plain text in function_result)" },
-				{ value: "status", label: "status", description: "Show current PNG input mode" },
+				{ value: "status", label: "status", description: "Show current PNG & toolChoice status" },
+				{ value: "reset", label: "reset", description: "Reset any cached model fallback flags" },
 			].filter((i) => i.value.startsWith(prefix.trim().toLowerCase()));
 			return opts.length > 0 ? opts : null;
 		},
 		handler: async (args, ctx) => {
 			const sub = args.trim().toLowerCase();
+			if (sub === "reset") {
+				autoToolChoiceModels.clear();
+				seedlessSignatureModels.clear();
+				ctx.ui.notify("已重置所有模型的强制工具与签名兼容标记", "info");
+				return;
+			}
 			if (sub === "status") {
+				const modelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "none";
+				const tcState = autoToolChoiceModels.has(modelKey) ? "auto(已降级)" : "强制工具(any/required)";
 				ctx.ui.notify(
-					`当前 PNG 输入模式：${pngInputEnabled ? "开启（白底黑字 PNG -> function_result）" : "关闭（纯文本 -> function_result）"}`,
+					`PNG输入：${pngInputEnabled ? "开启" : "关闭"} | 当前模型策略：${tcState}`,
 					"info",
 				);
 				return;
@@ -390,7 +427,6 @@ export default function toolOnlyIoExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	// Queue PNG toggle decisions for newly submitted user inputs; locked by `(userTurnIndex, hash)` on outbound pass
 	pi.on("input", async () => {
 		pendingQueueModes.push(pngInputEnabled);
 		return { action: "continue" };
@@ -399,20 +435,20 @@ export default function toolOnlyIoExtension(pi: ExtensionAPI): void {
 	// -------------------------------------------------------------------------
 	// 4. Outbound `convertToLlm` Boundary (`context_with_system`)
 	// -------------------------------------------------------------------------
-	pi.on("context_with_system", async (event) => {
+	pi.on("context_with_system", async (event, ctx) => {
 		const bootstrapRaw = pi.getFlag("tool-only-bootstrap");
 		const bootstrapText =
 			typeof bootstrapRaw === "string" && bootstrapRaw.length > 0 ? bootstrapRaw : DEFAULT_BOOTSTRAP_TEXT;
+		const modelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "unknown";
+		const allowSyntheticCalls = !seedlessSignatureModels.has(modelKey);
 
 		const normalized = normalizeAgentMessagesToLlm(event.messages as unknown as AnyAgentMsg[]);
-
-		// Change 1: Move 100% of system_instruction into `emit_reply.description`, clear top-level system prompt
 		const withMigratedPrompt = migrateTranscriptSystemToToolDescription(normalized, EMIT_REPLY_TOOL_NAME);
 
-		// Change 2 + Base Spec: Fold user inputs into `emit_reply` toolResult (and convert to white-bg PNG when active)
 		const folded = foldConversationToToolOnly(withMigratedPrompt, {
 			replyToolName: EMIT_REPLY_TOOL_NAME,
 			bootstrapText,
+			allowSyntheticCalls,
 			shouldRenderUserAsPng: (userMsg, userTurnIndex) => {
 				const plain = extractPlainTextFromUserMsg(userMsg);
 				const turnKey = buildTurnModeKey(userTurnIndex, plain);
@@ -427,36 +463,39 @@ export default function toolOnlyIoExtension(pi: ExtensionAPI): void {
 				} satisfies PersistedTurnMode);
 				return fallbackMode;
 			},
+			onPngFallbackToText: (reason) => {
+				if (ctx.hasUI && warnedPngFallbackReason !== reason) {
+					warnedPngFallbackReason = reason;
+					ctx.ui.notify(
+						reason === "missing_canvas_for_unicode"
+							? "未安装 @napi-rs/canvas，已自动回退为纯文本发送以避免中文变成乱码方块"
+							: "系统缺少可用中文字体，已自动回退为纯文本发送以避免中文变成空白方块",
+						"warning",
+					);
+				}
+			},
 		});
 
 		return { messages: folded as unknown as typeof event.messages };
 	});
 
 	// -------------------------------------------------------------------------
-	// 5. Final Provider Payload Enforcement & HTTP 400 Auto-Fallback
+	// 5. Final Provider Payload Enforcement
 	// -------------------------------------------------------------------------
 	pi.on("before_provider_request", (event, ctx) => {
 		const modelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "unknown";
-		const forceToolChoice = !autoFallbackModels.has(modelKey);
-		lastRequestModelKey = modelKey;
-		lastRequestUsedForceToolChoice = forceToolChoice;
+		const forceToolChoice = !autoToolChoiceModels.has(modelKey);
+		lastRequestHttpStatus = null;
 
 		return finalizeProviderPayload(event.payload, {
 			api: ctx.model?.api,
+			modelId: ctx.model?.id,
 			replyToolName: EMIT_REPLY_TOOL_NAME,
 			forceToolChoice,
 		});
 	});
 
-	pi.on("after_provider_response", (event, ctx) => {
-		if (event.status === 400 && lastRequestUsedForceToolChoice && lastRequestModelKey) {
-			autoFallbackModels.add(lastRequestModelKey);
-			if (ctx.hasUI) {
-				ctx.ui.notify(
-					`模型 ${lastRequestModelKey} 对强制 toolChoice 返回 HTTP 400，已自动回退为 toolChoice: "auto"`,
-					"warning",
-				);
-			}
-		}
+	pi.on("after_provider_response", (event) => {
+		lastRequestHttpStatus = event.status;
 	});
 }

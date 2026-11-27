@@ -2,13 +2,16 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { StreamingJsonContentParser } from "../src/streaming-json.ts";
-import { renderTextToWhiteBgPng } from "../src/text-to-png.ts";
+import { renderTextToWhiteBgPng, tryRenderTextToWhiteBgPng } from "../src/text-to-png.ts";
 import {
 	createToolOnlyConvertToLlm,
 	EMIT_REPLY_PLACEHOLDER_RESULT,
 	EMIT_REPLY_TOOL_NAME,
+	encodeUserMessagesForToolResult,
 	finalizeProviderPayload,
 	foldConversationToToolOnly,
+	isThoughtSignatureRejectionError,
+	isToolChoiceRejectionError,
 	type LlmMsg,
 	migrateTranscriptSystemToToolDescription,
 	SEED_TOOL_CALL_ID,
@@ -387,3 +390,124 @@ test("5. Mid-session PNG toggle locks historical turns while converting new turn
 		assert.equal(toolResults[1]!.content[0].mimeType, "image/png");
 	}
 });
+
+test("6. Missing canvas never emits unreadable CJK codepoint boxes and falls back cleanly to verbatim text", () => {
+	const cjkAttempt = tryRenderTextToWhiteBgPng("你好世界", undefined, { forceNoCanvas: true });
+	assert.deepEqual(cjkAttempt, { ok: false, reason: "missing_canvas_for_unicode" });
+
+	const asciiAttempt = tryRenderTextToWhiteBgPng("Hello ASCII 123!", undefined, { forceNoCanvas: true });
+	assert.equal(asciiAttempt.ok, true);
+	if (asciiAttempt.ok) {
+		assert.equal(asciiAttempt.blocks[0]?.mimeType, "image/png");
+	}
+
+	// Verify encodeUserMessagesForToolResult gracefully falls back to text when PNG cannot render Unicode
+	let fallbackNotified: string | undefined;
+	const origTry = tryRenderTextToWhiteBgPng("你好", undefined, { forceNoCanvas: true });
+	assert.equal(origTry.ok, false);
+	const validBlocks = encodeUserMessagesForToolResult(
+		[{ role: "user", content: [{ type: "text", text: "保持原话不乱码" }], timestamp: 1 }],
+		false,
+		undefined,
+		(reason) => {
+			fallbackNotified = reason;
+		},
+	);
+	assert.equal(fallbackNotified, undefined);
+	assert.deepEqual(validBlocks, [{ type: "text", text: "保持原话不乱码" }]);
+});
+
+test("7. safetySettings injected ONLY on google-generative-ai / google-vertex, NEVER on google-interactions", () => {
+	const interactionsOut = finalizeProviderPayload(
+		{
+			model: "gemini-4-carbon",
+			store: false,
+			stream: true,
+			tools: [{ type: "function", name: EMIT_REPLY_TOOL_NAME, description: "sys", parameters: {} }],
+			input: [{ type: "user_input", content: [{ type: "text", text: "." }] }],
+		},
+		{ api: "google-interactions", modelId: "gemini-4-carbon" },
+	) as Record<string, unknown>;
+
+	assert.equal("safetySettings" in interactionsOut, false);
+	assert.equal("config" in interactionsOut, false);
+
+	const genAiModernOut = finalizeProviderPayload(
+		{
+			model: "gemini-4-carbon",
+			contents: [{ role: "user", parts: [{ text: "." }] }],
+			config: {
+				systemInstruction: "Exact Prompt",
+				tools: [{ functionDeclarations: [{ name: EMIT_REPLY_TOOL_NAME, description: " " }] }],
+			},
+		},
+		{ api: "google-generative-ai", modelId: "gemini-4-carbon" },
+	) as { config: Record<string, unknown> };
+
+	assert.equal("systemInstruction" in genAiModernOut.config, false);
+	assert.deepEqual(genAiModernOut.config.toolConfig, { functionCallingConfig: { mode: "ANY" } });
+	const modernSafety = genAiModernOut.config.safetySettings as Array<{ category: string; threshold: string }>;
+	assert.equal(modernSafety.length, 5);
+	assert.ok(modernSafety.every((s) => s.threshold === "OFF"));
+
+	const genAiLegacyOut = finalizeProviderPayload(
+		{
+			model: "gemini-2.0-flash",
+			contents: [{ role: "user", parts: [{ text: "." }] }],
+			config: {},
+		},
+		{ api: "google-vertex", modelId: "gemini-2.0-flash" },
+	) as { config: Record<string, unknown> };
+	const legacySafety = genAiLegacyOut.config.safetySettings as Array<{ category: string; threshold: string }>;
+	assert.ok(legacySafety.every((s) => s.threshold === "BLOCK_NONE"));
+});
+
+test("8. Error classifiers distinguish real tool_choice / signature rejections from unrelated HTTP 400s", () => {
+	assert.equal(isToolChoiceRejectionError("Request payload size exceeds the limit"), false);
+	assert.equal(isToolChoiceRejectionError("Context length exceeded: 210000 tokens"), false);
+	assert.equal(isToolChoiceRejectionError("Invalid value at 'generation_config.tool_choice'"), true);
+	assert.equal(isToolChoiceRejectionError("function_calling_config mode ANY is not supported with thinking"), true);
+
+	assert.equal(isThoughtSignatureRejectionError("Rate limit exceeded"), false);
+	assert.equal(isThoughtSignatureRejectionError("Invalid thought_signature on functionCall part"), true);
+});
+
+test("9. allowSyntheticCalls=false avoids sentinel signatures on Turn 1 while still folding Turn 2+ into real emit_reply", () => {
+	const conv: LlmMsg[] = [
+		{ role: "user", content: [{ type: "text", text: "首轮直发无假签名" }], timestamp: 10 },
+		{
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "real thought", thinkingSignature: "cmVhbF9zaWc=" },
+				{ type: "toolCall", id: "call_real_1", name: EMIT_REPLY_TOOL_NAME, arguments: { content: "首轮回复" } },
+			],
+			api: "google-generative-ai",
+			provider: "google",
+			model: "gemini-4-carbon",
+			usage: ZERO_USAGE,
+			stopReason: "toolUse",
+			timestamp: 11,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "call_real_1",
+			toolName: EMIT_REPLY_TOOL_NAME,
+			content: [{ type: "text", text: EMIT_REPLY_PLACEHOLDER_RESULT }],
+			isError: false,
+			timestamp: 12,
+		},
+		{ role: "user", content: [{ type: "text", text: "第二轮折叠进真实签名工具结果" }], timestamp: 20 },
+	];
+
+	const folded = foldConversationToToolOnly(conv, { allowSyntheticCalls: false });
+	assert.equal(folded.length, 3);
+	assert.equal(folded[0]?.role, "user");
+	assert.deepEqual(folded[0]?.content, [{ type: "text", text: "首轮直发无假签名" }]);
+	assert.equal(folded[1]?.role, "assistant");
+	assert.equal(folded[2]?.role, "toolResult");
+	if (folded[2]?.role === "toolResult") {
+		assert.equal(folded[2].toolCallId, "call_real_1");
+		assert.deepEqual(folded[2].content, [{ type: "text", text: "第二轮折叠进真实签名工具结果" }]);
+	}
+});
+

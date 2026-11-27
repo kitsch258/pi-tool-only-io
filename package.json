@@ -1,6 +1,6 @@
 {
   "name": "pi-tool-only-io",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Pi extension for flexible prompt orchestration and tool-call utilization",
   "type": "module",
   "author": "kitsch258",
